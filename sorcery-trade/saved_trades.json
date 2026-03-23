@@ -1,0 +1,41 @@
+[
+  {
+    "created_at": "2026-03-23T01:37:27.568670+00:00",
+    "id": "2797d4ae-b959-4987-9e9e-99fcb1173dce",
+    "last_checked_at": "2026-03-23T01:37:27.568670+00:00",
+    "side_a": [
+      {
+        "alert": false,
+        "current_available": true,
+        "current_note": "manual override",
+        "current_price": "200093",
+        "current_source": "manual",
+        "finish": "Standard",
+        "name": "Abaddon Succubus",
+        "original_price": "200093",
+        "set_name": "Gothic",
+        "variance_percent": ""
+      }
+    ],
+    "side_b": [
+      {
+        "alert": false,
+        "current_available": true,
+        "current_note": "manual override",
+        "current_price": "200000",
+        "current_source": "manual",
+        "finish": "Standard",
+        "name": "Aino",
+        "original_price": "200000",
+        "set_name": "Gothic",
+        "variance_percent": ""
+      }
+    ],
+    "totals_at_trade": {
+      "difference": "93",
+      "percentDiff": "0.04648919126303134521223815463",
+      "totalA": "200093",
+      "totalB": "200000"
+    }
+  }
+]

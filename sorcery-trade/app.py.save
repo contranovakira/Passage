@@ -1,0 +1,304 @@
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Optional
+import uuid
+
+import requests
+
+TCG_SEARCH_URL = "https://mp-search-api.tcgplayer.com/v1/search/request"
+BALANCE_THRESHOLD_PERCENT = Decimal("3.5")
+
+
+@dataclass
+class CardInput:
+    name: str
+    set_name: str
+    finish: str = "Standard"
+
+
+@dataclass
+class PriceResult:
+    available: bool
+    market: Optional[Decimal] = None
+    low: Optional[Decimal] = None
+    product_name: Optional[str] = None
+    reason: str = ""
+
+
+@dataclass
+class TradeCard:
+    name: str
+    set_name: str
+    finish: str
+    price: Optional[Decimal] = None
+    available: bool = False
+    source: str = "api"
+    note: str = ""
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+
+@dataclass
+class TradeState:
+    side_a: list[TradeCard] = field(default_factory=list)
+    side_b: list[TradeCard] = field(default_factory=list)
+
+
+def parse_money(raw_value) -> Optional[Decimal]:
+    if raw_value in (None, ""):
+        return None
+
+    try:
+        return Decimal(str(raw_value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+
+
+def fetch_tcg_price(card: CardInput) -> PriceResult:
+    payload = {
+        "algorithm": "sales_synonym_v2",
+        "from": 0,
+        "size": 10,
+        "filters": {"term": {"productName": f"{card.name} {card.set_name}"}},
+    }
+
+    try:
+        response = requests.post(
+            TCG_SEARCH_URL,
+            json=payload,
+            timeout=8,
+            headers={"User-Agent": "sorcery-trade-cli/1.0"},
+        )
+        response.raise_for_status()
+        data = response.json()
+    except requests.RequestException as exc:
+        return PriceResult(available=False, reason=f"lookup failed: {exc}")
+    except ValueError:
+        return PriceResult(available=False, reason="lookup returned invalid JSON")
+
+    results = data.get("results", [])
+    if not isinstance(results, list) or not results:
+        return PriceResult(available=False, reason="no search results")
+
+    for product in results:
+        market = parse_money(product.get("marketPrice"))
+        low = parse_money(product.get("lowestListingPrice"))
+        if market is None and low is None:
+            continue
+
+        product_name = product.get("productName") or card.name
+        return PriceResult(
+            available=True,
+            market=market or low,
+            low=low,
+            product_name=product_name,
+            reason="",
+        )
+
+    return PriceResult(available=False, reason="results had no usable prices")
+
+
+def calculate_totals(state: TradeState):
+    def calc_side(cards: list[TradeCard]):
+        total = sum(
+            ((card.price or Decimal("0")) for card in cards if card.available),
+            Decimal("0"),
+        )
+        unavailable = sum(1 for card in cards if not card.available)
+        return total, unavailable
+
+    total_a, unavailable_a = calc_side(state.side_a)
+    total_b, unavailable_b = calc_side(state.side_b)
+
+    difference = abs(total_a - total_b)
+    average = (total_a + total_b) / 2 if (total_a + total_b) > 0 else Decimal("0")
+    percent_diff = (difference / average * 100) if average > 0 else Decimal("0")
+
+    return {
+        "totalA": total_a,
+        "totalB": total_b,
+        "difference": difference,
+        "percentDiff": percent_diff,
+        "isBalanced": percent_diff <= BALANCE_THRESHOLD_PERCENT,
+        "unavailableA": unavailable_a,
+        "unavailableB": unavailable_b,
+    }
+
+
+def format_money(value: Optional[Decimal]) -> str:
+    if value is None:
+        return "Unavailable"
+    return f"${value.quantize(Decimal('0.01'))}"
+
+
+def card_label(card: TradeCard) -> str:
+    return f"{card.name} [{card.set_name}] ({card.finish})"
+
+
+def display_trade(state: TradeState, totals):
+    print("\n=== TRADE STATE ===")
+
+    def print_side(title: str, cards: list[TradeCard]):
+        print(f"\n{title}:")
+        if not cards:
+            print("  No cards yet.")
+            return
+
+        for index, card in enumerate(cards, start=1):
+            print(f"  {index}. {card_label(card)}")
+            if card.available:
+                print(f"     {format_money(card.price)} via {card.source}")
+            else:
+                print(f"     Unavailable ({card.note or 'missing price data'})")
+
+    print_side("Side A", state.side_a)
+    print_side("Side B", state.side_b)
+
+    print("\n=== TOTALS ===")
+    print(
+        f"Side A: {format_money(totals['totalA'])} "
+        f"({totals['unavailableA']} unavailable)"
+    )
+    print(
+        f"Side B: {format_money(totals['totalB'])} "
+        f"({totals['unavailableB']} unavailable)"
+    )
+    print(f"Difference: {format_money(totals['difference'])}")
+    print(f"Delta: {totals['percentDiff']:.2f}%")
+
+    if totals["unavailableA"] or totals["unavailableB"]:
+        print("Status: Incomplete pricing data")
+    elif totals["isBalanced"]:
+        print("Status: Within 3.5%")
+    else:
+        print("Status: Outside 3.5%")
+
+
+def prompt_nonempty(label: str) -> str:
+    while True:
+        value = input(label).strip()
+        if value:
+            return value
+        print("Please enter a value.")
+
+
+def prompt_optional(label: str, default: str = "") -> str:
+    value = input(label).strip()
+    return value or default
+
+
+def prompt_side() -> str:
+    while True:
+        side = input("Choose a side (A/B): ").strip().upper()
+        if side in {"A", "B"}:
+            return side
+        print("Enter A or B.")
+
+
+def prompt_decimal(label: str) -> Optional[Decimal]:
+    raw_value = input(label).strip()
+    if not raw_value:
+        return None
+
+    try:
+        amount = Decimal(raw_value)
+    except InvalidOperation:
+        print("Invalid amount.")
+        return prompt_decimal(label)
+
+    if amount < 0:
+        print("Amount must be non-negative.")
+        return prompt_decimal(label)
+
+    return amount
+
+
+def maybe_prompt_manual_price(card: CardInput, price_result: PriceResult) -> tuple[bool, Optional[Decimal], str, str]:
+    print(f"\nNo live price found for {card.name}.")
+    if price_result.reason:
+        print(f"Reason: {price_result.reason}")
+
+    manual_price = prompt_decimal("Enter a manual price, or press enter to keep unavailable: ")
+    if manual_price is None:
+        return False, None, "none", price_result.reason or "no price entered"
+
+    return True, manual_price, "manual", "manual override"
+
+
+def add_card(side: str, card_input: CardInput, state: TradeState):
+    price_result = fetch_tcg_price(card_input)
+
+    available = price_result.available
+    price = price_result.market
+    source = "api"
+    note = price_result.product_name or ""
+
+    if not available:
+        available, price, source, note = maybe_prompt_manual_price(card_input, price_result)
+
+    new_card = TradeCard(
+        name=card_input.name,
+        set_name=card_input.set_name,
+        finish=card_input.finish,
+        price=price,
+        available=available,
+        source=source,
+        note=note,
+    )
+
+    if side == "A":
+        state.side_a.append(new_card)
+    else:
+        state.side_b.append(new_card)
+
+    return calculate_totals(state)
+
+
+def prompt_card() -> CardInput:
+    name = prompt_nonempty("Card name: ")
+    set_name = prompt_nonempty("Set name: ")
+    finish = prompt_optional("Finish [Standard]: ", "Standard")
+    return CardInput(name=name, set_name=set_name, finish=finish)
+
+
+def print_help():
+    print("\nCommands:")
+    print("  add      Add a card to side A or B")
+    print("  show     Show the current trade")
+    print("  reset    Clear both sides")
+    print("  help     Show available commands")
+    print("  quit     Exit")
+
+
+def main():
+    print("Sorcery Trade Evaluator")
+    print("Build a trade, fetch prices when possible, and fall back to manual entry when needed.")
+
+    state = TradeState()
+    print_help()
+
+    while True:
+        command = input("\nCommand: ").strip().lower()
+
+        if command == "add":
+            side = prompt_side()
+            card = prompt_card()
+            totals = add_card(side, card, state)
+            display_trade(state, totals)
+        elif command == "show":
+            display_trade(state, calculate_totals(state))
+        elif command == "reset":
+            state = TradeState()
+            print("Trade reset.")
+        elif command in {"help", "?"}:
+            print_help()
+        elif command in {"quit", "exit"}:
+            print("Goodbye.")
+            break
+        elif not command:
+            continue
+        else:
+            print("Unknown command. Type 'help' to see the options.")
+
+
+if __name__ == "__main__":
+    main()
